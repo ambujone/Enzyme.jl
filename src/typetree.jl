@@ -145,6 +145,52 @@ function get_offsets(@nospecialize(T::Type))
     return results
 end
 
+"""
+    is_reference_typetree(T)
+
+Whether [`get_offsets`](@ref) describes a `T` as a single pointer without looking at
+its fields, i.e. as a reference to the object rather than as its contents.
+"""
+function is_reference_typetree(@nospecialize(T::Type))
+    T <: DataType && return true
+    T <: AbstractString && return true
+    T <: Core.SimpleVector && return true
+    T <: Array && return true
+    @static if VERSION >= v"1.11-"
+        T <: GenericMemory && return true
+    end
+    for sT in TypeTreeEmptyPointers
+        T == sT && return true
+    end
+    return false
+end
+
+"""
+    has_union_typetree(T)
+
+Whether [`get_offsets`](@ref) of `T` reaches a `Union` field stored inline, which it
+describes as a pointer although its bytes hold whichever member is live.
+"""
+function has_union_typetree(@nospecialize(T::Type))
+    (T isa DataType && !is_reference_typetree(T)) || return false
+    for sT in (Integer, Enum, TypeTreePrimitives...)
+        T <: sT && return false
+    end
+    (T <: Ptr || T <: Core.LLVMPtr) && return false
+    for f in 1:fieldcount(T)
+        subT = typed_fieldtype(T, f)
+        if subT isa Union
+            allocatedinline(subT) && return true
+            continue
+        end
+        if !allocatedinline(subT) || subT isa UnionAll || subT == Union{}
+            continue
+        end
+        has_union_typetree(subT) && return true
+    end
+    return false
+end
+
 function push_offset_md!(mds::Vector{LLVM.Metadata}, sT::API.CConcreteType, rel_off::Int)
     if sT == API.DT_Pointer
         push!(mds, LLVM.MDString("Pointer"))

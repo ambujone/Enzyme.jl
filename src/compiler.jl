@@ -32,6 +32,8 @@ import Enzyme:
     to_fullmd,
     fullmd_entries,
     fullmd_entries_to_md,
+    is_reference_typetree,
+    has_union_typetree,
     TypeAnalysis,
     FnTypeInfo,
     Logic,
@@ -6404,6 +6406,58 @@ function GPUCompiler.compile_unhooked(output::Symbol, job::CompilerJob{<:EnzymeT
 end
 
 """
+    loadstore_entries(world, inst, dl, enzyme_ctx)
+
+The `(type, offset)` entries for the bytes read by the load or written by the store
+`inst`, and their number, or `nothing` if its LLVM type already says what they are (a
+float or a pointer), if its pointer cannot be traced back to a Julia object of known
+concrete type without inline `Union` fields (whose bytes have no single type), or if
+the Julia layout only has integers there.
+
+Type analysis otherwise takes the type of those bytes from that of the memory behind
+the base pointer, which it only keeps up to `maxtypeoffset`. An integer load or store
+past it (e.g. of the bits of a `Float64` literal, as SROA leaves them) would have no
+type at all.
+"""
+function loadstore_entries(world::UInt, inst::Union{LLVM.LoadInst, LLVM.StoreInst}, dl::LLVM.DataLayout, enzyme_ctx::EnzymeContext)
+    ops = LLVM.operands(inst)
+    ty = inst isa LLVM.LoadInst ? LLVM.value_type(inst) : LLVM.value_type(ops[1])
+    ptr = inst isa LLVM.LoadInst ? ops[1] : ops[2]
+    if ty isa LLVM.FloatingPointType || ty isa LLVM.PointerType || !LLVM.issized(ty)
+        return nothing
+    end
+    size = Int(LLVM.storage_size(dl, ty))
+    entries = memtransfer_entries(world, ptr, size, enzyme_ctx, 0, 0, true)
+    entries === nothing && return nothing
+    for (ct, _) in entries
+        if ct != API.DT_Integer && ct != API.DT_Anything && ct != API.DT_Unknown
+            return entries, size
+        end
+    end
+    return nothing
+end
+
+"""
+    entries_typetree(entries, size, ctx)
+
+The typetree of a value of `size` bytes described by `(type, offset)` entries, each of
+which covers the bytes from its offset up to the next entry's.
+"""
+function entries_typetree(entries::Vector{Tuple{API.CConcreteType, Int}}, size::Int, ctx)
+    tt = TypeTree()
+    for (i, (ct, off)) in enumerate(entries)
+        ct == API.DT_Unknown && continue
+        stop = i == length(entries) ? size : min(size, entries[i + 1][2])
+        # a float or pointer is named by its first byte, an integer by each of them
+        last = (ct == API.DT_Integer || ct == API.DT_Anything) ? stop - 1 : off
+        for b in off:last
+            merge!(tt, TypeTree(ct, b, ctx))
+        end
+    end
+    return tt
+end
+
+"""
     memtransfer_truetype(world, ptr, sz, enzyme_ctx)
 
 The `enzyme_truetype` metadata for a memcpy/memmove/memset of `sz` bytes at
@@ -6421,19 +6475,19 @@ function memtransfer_truetype(world::UInt, @nospecialize(ptr::LLVM.Value), @nosp
     return fullmd_entries_to_md(entries)
 end
 
-function memtransfer_entries(world::UInt, @nospecialize(ptr::LLVM.Value), nbytes::Union{Int, Nothing}, enzyme_ctx::EnzymeContext, extra_offset::Int, depth::Int)
+function memtransfer_entries(world::UInt, @nospecialize(ptr::LLVM.Value), nbytes::Union{Int, Nothing}, enzyme_ctx::EnzymeContext, extra_offset::Int, depth::Int, nounion::Bool = false)
     base, offset = get_base_and_offset(ptr)
     offset += extra_offset
     legal, jTy, byref = abs_typeof(base, enzyme_ctx)
     if !legal
         if base isa LLVM.AllocaInst && nbytes !== nothing && offset >= 0 && depth < 4
-            return alloca_memtransfer_entries(world, base, offset, nbytes, enzyme_ctx, depth)
+            return alloca_memtransfer_entries(world, base, offset, nbytes, enzyme_ctx, depth, nounion)
         end
         return nothing
     end
     if byref == GPUCompiler.BITS_VALUE && jTy <: Ptr
         ET = eltype(jTy)
-        if Base.isconcretetype(ET)
+        if Base.isconcretetype(ET) && !(nounion && has_union_typetree(ET))
             sz_et = allocatedinline(ET) ? Base.aligned_sizeof(ET) : actual_size(ET)
             if sz_et > 0
                 jTy = ET
@@ -6446,6 +6500,7 @@ function memtransfer_entries(world::UInt, @nospecialize(ptr::LLVM.Value), nbytes
         end
     end
     Base.isconcretetype(jTy) || return nothing
+    nounion && has_union_typetree(jTy) && return nothing
     if jTy isa UnionAll ||
             jTy isa Union ||
             jTy == Union{} ||
@@ -6453,10 +6508,15 @@ function memtransfer_entries(world::UInt, @nospecialize(ptr::LLVM.Value), nbytes
             (is_concrete_tuple(jTy) && any(T2 isa Core.TypeofVararg for T2 in jTy.parameters))
         return nothing
     end
+    # `get_offsets` describes these as the reference they are when stored in a field,
+    # not the memory of the object itself.
+    if byref != GPUCompiler.BITS_VALUE && !allocatedinline(jTy) && is_reference_typetree(jTy)
+        return nothing
+    end
     size = Compiler.datatype_layoutsize(jTy)
     @assert offset >= 0
-    if offset < size && nbytes !== nothing && size - offset >= nbytes
-        @assert byref == GPUCompiler.BITS_REF || byref == GPUCompiler.MUT_REF
+    # With BITS_VALUE, `ptr` is itself the value of type `jTy`, not a pointer to one.
+    if byref != GPUCompiler.BITS_VALUE && offset < size && nbytes !== nothing && size - offset >= nbytes
         return fullmd_entries(world, jTy, offset, nbytes)
     elseif byref == GPUCompiler.BITS_VALUE && jTy <: Ptr && eltype(jTy) == Any
         # Todo generalize this
@@ -6472,7 +6532,7 @@ The truetype entries for the `nbytes` bytes at `offset` into the untyped
 `alloca`, pieced together from the memcpy/memmove(s) whose destinations cover
 those bytes, or `nothing` if some byte is not covered by a copy from a typed source.
 """
-function alloca_memtransfer_entries(world::UInt, alloca::LLVM.AllocaInst, offset::Int, nbytes::Int, enzyme_ctx::EnzymeContext, depth::Int)
+function alloca_memtransfer_entries(world::UInt, alloca::LLVM.AllocaInst, offset::Int, nbytes::Int, enzyme_ctx::EnzymeContext, depth::Int, nounion::Bool = false)
     # (destination offset, size, source pointer) of each copy into the alloca
     copies = Tuple{Int, Int, LLVM.Value}[]
     todo = LLVM.Value[alloca]
@@ -6517,7 +6577,7 @@ function alloca_memtransfer_entries(world::UInt, alloca::LLVM.AllocaInst, offset
         best === nothing && return nothing
         doff, csz, src = best
         len = min(doff + csz, stop) - cur
-        piece = memtransfer_entries(world, src, len, enzyme_ctx, cur - doff, depth + 1)
+        piece = memtransfer_entries(world, src, len, enzyme_ctx, cur - doff, depth + 1, nounion)
         piece === nothing && return nothing
         for (sT, off) in piece
             off < len || continue
@@ -7056,6 +7116,21 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
                 else
                     inst.metadata["enzyme_type"] =
                         to_md(typetree_in_world(job.world, Ptr{Cvoid}, ctx, dl, seen), ctx)
+                end
+            end
+        end
+
+        # Give integer loads and stores the type of the Julia memory they access.
+        if isa(inst, LLVM.LoadInst) || isa(inst, LLVM.StoreInst)
+            found = loadstore_entries(job.world, inst, DL, enzyme_ctx)
+            if found !== nothing
+                entries, size = found
+                inst.metadata["enzyme_truetype"] = fullmd_entries_to_md(entries)
+                # a load also is a value, whose type is that of the bytes
+                if isa(inst, LLVM.LoadInst) && !haskey(inst.metadata, "enzyme_type")
+                    ec = entries_typetree(entries, size, ctx)
+                    inst.metadata["enzyme_type"] = to_md(ec, ctx)
+                    LLVM.dispose(ec)
                 end
             end
         end
